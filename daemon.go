@@ -89,7 +89,7 @@ func NewWheelpadDaemon(devicePath string, cfg Config) (*WheelpadDaemon, error) {
 	}
 
 	// Virtual touchpad for forwarding normal events (copies physical device capabilities)
-	vPad, err := CloneDeviceCustom("LetsNote-Virtual-Pad", pad)
+	vPad, err := CloneDeviceCustom("LetsNote-Virtual-Touchpad", pad)
 	if err != nil {
 		pad.Ungrab()
 		pad.Close()
