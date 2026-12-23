@@ -19,6 +19,8 @@ type WheelpadConfig struct {
 	Sensitivity   float64 `toml:"sensitivity"`
 	HiresStep     int32   `toml:"hires_step"`
 	NaturalScroll bool    `toml:"natural_scroll"`
+	// HorizontalGain multiplies two-finger horizontal scrolling.
+	HorizontalGain float64 `toml:"horizontal_gain"`
 }
 
 type Threshold struct {
@@ -53,12 +55,13 @@ func NewDefaultConfig() Config {
 			Name: "Synaptics TM3562-003",
 		},
 		Wheelpad: WheelpadConfig{
-			CenterX:       264,
-			CenterY:       264,
-			Deadzone:      195,
-			Sensitivity:   0.3,
-			HiresStep:     60,
-			NaturalScroll: false,
+			CenterX:        264,
+			CenterY:        264,
+			Deadzone:       195,
+			Sensitivity:    0.3,
+			HiresStep:      60,
+			NaturalScroll:  false,
+			HorizontalGain: 1,
 		},
 		Speed: SpeedConfig{
 			Thresholds: []Threshold{

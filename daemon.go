@@ -107,6 +107,7 @@ func NewWheelpadDaemon(devicePath string, cfg Config) (*WheelpadDaemon, error) {
 
 	writeMutex := &sync.Mutex{}
 	inertia := NewInertiaEngine(vScroll, writeMutex, cfg.Inertia)
+	inertia.horizontalGain = cfg.Wheelpad.HorizontalGain
 
 	var scrollSign int32 = 1
 	if cfg.Wheelpad.NaturalScroll {

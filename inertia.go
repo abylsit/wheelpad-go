@@ -17,8 +17,10 @@ type InertiaEngine struct {
 	minVelocity  float64
 	stopVelocity float64
 	gain         float64
-	interval     time.Duration
-	enabled      bool
+	// horizontalGain scales finger-driven horizontal scrolling only; glides are long enough.
+	horizontalGain float64
+	interval       time.Duration
+	enabled        bool
 
 	mu        sync.Mutex
 	cancelFn  context.CancelFunc
@@ -143,7 +145,28 @@ func wheelSteps(remainder *int32, value int32) int32 {
 	return steps
 }
 
+// horizontalClicks turns horizontal movement into whole detents (multiples of 120).
+// Ghostty rounds each horizontal event on its own, so partial detents are lost there.
+// A reversal drops the leftover so the new direction responds immediately.
+func horizontalClicks(remainder *int32, value int32) int32 {
+	if (*remainder > 0 && value < 0) || (*remainder < 0 && value > 0) {
+		*remainder = 0
+	}
+	return wheelSteps(remainder, value)
+}
+
+// scaleHorizontal applies horizontal_gain; unset or invalid gains leave the value alone.
+func (ie *InertiaEngine) scaleHorizontal(value int32) int32 {
+	if ie.horizontalGain <= 0 {
+		return value
+	}
+	return int32(math.Round(float64(value) * ie.horizontalGain))
+}
+
 func (ie *InertiaEngine) writeScroll(value int32, horizontal bool) {
+	if horizontal {
+		value = ie.scaleHorizontal(value)
+	}
 	ie.writeScrollContext(context.Background(), value, horizontal)
 }
 
@@ -153,13 +176,18 @@ func (ie *InertiaEngine) writeScrollContext(ctx context.Context, value int32, ho
 	if ctx.Err() != nil {
 		return
 	}
-	axis := 0
 	legacy, hires := evdev.EvCode(evdev.REL_WHEEL), evdev.EvCode(evdev.REL_WHEEL_HI_RES)
+	var steps int32
 	if horizontal {
-		axis = 1
 		legacy, hires = evdev.REL_HWHEEL, evdev.REL_HWHEEL_HI_RES
+		steps = horizontalClicks(&ie.remainder[1], value)
+		if steps == 0 {
+			return
+		}
+		value = steps * 120
+	} else {
+		steps = wheelSteps(&ie.remainder[0], value)
 	}
-	steps := wheelSteps(&ie.remainder[axis], value)
 	if steps != 0 {
 		ie.vScroll.WriteOne(&evdev.InputEvent{Type: evdev.EV_REL, Code: legacy, Value: steps})
 	}

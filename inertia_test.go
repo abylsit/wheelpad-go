@@ -143,3 +143,26 @@ func TestLaunchVelocity(t *testing.T) {
 		}
 	}
 }
+
+func TestHorizontalClicks(t *testing.T) {
+	var r int32
+	for i, c := range []struct{ value, want int32 }{
+		{60, 0}, {60, 1}, {100, 0}, {-60, 0}, {-60, -1}, {240, 2},
+	} {
+		if got := horizontalClicks(&r, c.value); got != c.want {
+			t.Fatalf("event %d: got %d want %d", i, got, c.want)
+		}
+	}
+}
+
+func TestScaleHorizontal(t *testing.T) {
+	for _, c := range []struct {
+		gain float64
+		want int32
+	}{{0, -10}, {-1, -10}, {1, -10}, {6, -60}} {
+		engine := &InertiaEngine{horizontalGain: c.gain}
+		if got := engine.scaleHorizontal(-10); got != c.want {
+			t.Fatalf("gain=%v: got %d want %d", c.gain, got, c.want)
+		}
+	}
+}

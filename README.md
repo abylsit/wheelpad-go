@@ -121,6 +121,7 @@ deadzone = 195
 sensitivity = 0.3
 hires_step = 60
 natural_scroll = false
+horizontal_gain = 1.0  # two-finger horizontal speed; sent as whole wheel clicks
 
 [speed]
 thresholds = [
