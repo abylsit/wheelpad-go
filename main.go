@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -130,6 +131,9 @@ func main() {
 		os.Exit(1)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	startHyprlandFocusWatcher(ctx, daemon.inertia.Stop)
+
 	// Capture OS signals for clean shutdown
 	sigChan := make(chan os.Signal, 16)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2)
@@ -145,6 +149,7 @@ func main() {
 				logDebug("Momentum enabled by compositor")
 			default:
 				logInfo("シグナルを受け取りました: %v。シャットダウンします...", sig)
+				cancel()
 				daemon.Cleanup()
 				os.Exit(0)
 			}
@@ -154,6 +159,7 @@ func main() {
 	err = daemon.Run()
 	if err != nil {
 		logError("デーモンの動作中にエラーが発生しました: %v", err)
+		cancel()
 		daemon.Cleanup()
 		os.Exit(1)
 	}
