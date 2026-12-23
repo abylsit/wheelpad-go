@@ -166,6 +166,24 @@ systemctl --user stop wheelpad.service
 systemctl --user start wheelpad.service
 ```
 
+### Compositor modifier / workspace-scroll integration
+
+`SIGUSR1` immediately cancels momentum and inhibits new glides. `SIGUSR2`
+re-enables momentum for future flicks; it does not resume the cancelled glide.
+Direct finger-driven scrolling is unaffected, so Super+scroll can still switch
+workspaces without momentum running through multiple workspaces.
+
+Bind both Super keys' press/release in the compositor to send these signals to
+this user's `wheelpad-go` process (`pkill -USR1 -u "$USER" -x wheelpad-go` and
+`pkill -USR2 -u "$USER" -x wheelpad-go`). Release bindings must still fire after
+other keys are used or modifiers change. Bindings should be non-consuming and
+ignore modifiers so existing Super shortcuts continue to work. If both Super
+keys are held, only re-enable momentum once both have been released.
+
+This does not read keyboard devices or require additional input permissions.
+The compositor launches the signal sender asynchronously, so cancellation takes
+effect when the daemon receives the signal, not at the original key-event time.
+
 ## ライセンス
 
 [MIT License](LICENSE)

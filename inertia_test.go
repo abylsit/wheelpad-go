@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"os"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestWheelSteps(t *testing.T) {
@@ -68,6 +71,68 @@ func TestInertiaConfig(t *testing.T) {
 			t.Fatalf("got stopping velocity %v want %v", got, c.want)
 		}
 	}
+}
+
+func TestModifierInhibitsMomentum(t *testing.T) {
+	engine := &InertiaEngine{
+		enabled: true, minVelocity: 3, interval: time.Hour,
+		writeMutex: &sync.Mutex{},
+	}
+	defer engine.Stop()
+
+	engine.Trigger(8, 1, false, 10)
+	if engine.cancelFn == nil {
+		t.Fatal("normal flick did not start momentum")
+	}
+	engine.SetInhibited(true)
+	if engine.cancelFn != nil {
+		t.Fatal("modifier press did not cancel existing momentum")
+	}
+	engine.Trigger(8, 1, false, 10)
+	if engine.cancelFn != nil {
+		t.Fatal("flick while modifier held started momentum")
+	}
+	engine.SetInhibited(false)
+	if engine.cancelFn != nil {
+		t.Fatal("modifier release resumed old momentum")
+	}
+	engine.Trigger(8, 1, false, 10)
+	if engine.cancelFn == nil {
+		t.Fatal("new flick after modifier release did not start momentum")
+	}
+}
+
+func TestCancelledMomentumDoesNotWrite(t *testing.T) {
+	engine := &InertiaEngine{writeMutex: &sync.Mutex{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// vScroll is nil: a stale timer event must not attempt any device writes.
+	engine.writeScrollContext(ctx, 120, false)
+	if engine.remainder != [2]int32{} {
+		t.Fatal("cancelled momentum changed wheel remainders")
+	}
+}
+
+func TestMomentumControlsConcurrent(t *testing.T) {
+	engine := &InertiaEngine{
+		enabled: true, minVelocity: 3, interval: time.Hour,
+		writeMutex: &sync.Mutex{},
+	}
+	defer engine.Stop()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				engine.Trigger(8, 1, false, 10)
+				engine.SetInhibited(true)
+				engine.SetInhibited(false)
+				engine.Stop()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestLaunchVelocity(t *testing.T) {

@@ -22,6 +22,7 @@ type InertiaEngine struct {
 
 	mu        sync.Mutex
 	cancelFn  context.CancelFunc
+	inhibited bool
 	remainder [2]int32
 }
 
@@ -41,18 +42,13 @@ func NewInertiaEngine(vScroll *evdev.InputDevice, writeMutex *sync.Mutex, cfg In
 
 // Trigger starts the inertia scrolling loop. If an existing loop is active, it gets canceled first.
 func (ie *InertiaEngine) Trigger(angularVelocity float64, direction int32, horizontal bool, hiresStep int32) {
-	if !ie.enabled {
-		return
-	}
-
-	ie.Stop()
-
-	if math.Abs(angularVelocity) <= ie.minVelocity {
-		return
-	}
-
 	ie.mu.Lock()
 	defer ie.mu.Unlock()
+	ie.stopLocked()
+
+	if !ie.enabled || ie.inhibited || math.Abs(angularVelocity) <= ie.minVelocity {
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ie.cancelFn = cancel
@@ -74,9 +70,28 @@ func (ie *InertiaEngine) Stop() {
 	ie.mu.Lock()
 	defer ie.mu.Unlock()
 
+	ie.stopLocked()
+}
+
+// SetInhibited cancels momentum and prevents new glides while a WM modifier is held.
+// Direct finger-driven scroll events remain available for workspace switching.
+func (ie *InertiaEngine) SetInhibited(inhibited bool) {
+	ie.mu.Lock()
+	defer ie.mu.Unlock()
+	ie.inhibited = inhibited
+	if inhibited {
+		ie.stopLocked()
+	}
+}
+
+// Caller holds mu. Synchronize cancellation with writes so a pending timer tick
+// cannot emit another momentum event after Stop or SetInhibited returns.
+func (ie *InertiaEngine) stopLocked() {
 	if ie.cancelFn != nil {
+		ie.writeMutex.Lock()
 		ie.cancelFn()
 		ie.cancelFn = nil
+		ie.writeMutex.Unlock()
 	}
 }
 
@@ -105,7 +120,7 @@ func (ie *InertiaEngine) run(ctx context.Context, velocity float64, direction in
 				hiresValue = direction
 			}
 
-			ie.writeScroll(hiresValue, horizontal)
+			ie.writeScrollContext(ctx, hiresValue, horizontal)
 
 			velocity *= ie.friction
 		}
@@ -129,8 +144,15 @@ func wheelSteps(remainder *int32, value int32) int32 {
 }
 
 func (ie *InertiaEngine) writeScroll(value int32, horizontal bool) {
+	ie.writeScrollContext(context.Background(), value, horizontal)
+}
+
+func (ie *InertiaEngine) writeScrollContext(ctx context.Context, value int32, horizontal bool) {
 	ie.writeMutex.Lock()
 	defer ie.writeMutex.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	axis := 0
 	legacy, hires := evdev.EvCode(evdev.REL_WHEEL), evdev.EvCode(evdev.REL_WHEEL_HI_RES)
 	if horizontal {

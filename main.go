@@ -131,14 +131,24 @@ func main() {
 	}
 
 	// Capture OS signals for clean shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	sigChan := make(chan os.Signal, 16)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2)
 
 	go func() {
-		sig := <-sigChan
-		logInfo("シグナルを受け取りました: %v。シャットダウンします...", sig)
-		daemon.Cleanup()
-		os.Exit(0)
+		for sig := range sigChan {
+			switch sig {
+			case syscall.SIGUSR1:
+				daemon.inertia.SetInhibited(true)
+				logDebug("Momentum inhibited by compositor")
+			case syscall.SIGUSR2:
+				daemon.inertia.SetInhibited(false)
+				logDebug("Momentum enabled by compositor")
+			default:
+				logInfo("シグナルを受け取りました: %v。シャットダウンします...", sig)
+				daemon.Cleanup()
+				os.Exit(0)
+			}
+		}
 	}()
 
 	err = daemon.Run()
