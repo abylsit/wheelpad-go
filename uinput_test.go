@@ -5,7 +5,19 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"unsafe"
+
+	"github.com/holoplot/go-evdev"
 )
+
+func TestUinputStructSizes(t *testing.T) {
+	if got := unsafe.Sizeof(uinputSetup{}); got != 92 {
+		t.Fatalf("uinputSetup size = %d, want 92", got)
+	}
+	if got := unsafe.Sizeof(uinputAbsSetup{}); got != 28 {
+		t.Fatalf("uinputAbsSetup size = %d, want 28", got)
+	}
+}
 
 func TestDoIoctlPreservesErrno(t *testing.T) {
 	// ioctl arguments may be integer values, not memory addresses.
@@ -46,4 +58,28 @@ func TestUinputBitIoctls(t *testing.T) {
 			}
 		})
 	}
+	t.Run("abs-setup", func(t *testing.T) {
+		if err := ioctlUISETEVBIT(file.Fd(), 0x03); err != nil { // EV_ABS
+			t.Fatalf("set EV_ABS: %v", err)
+		}
+		abs := uinputAbsSetup{
+			Code: 0, // ABS_X
+			Absinfo: evdev.AbsInfo{
+				Minimum:    0,
+				Maximum:    528,
+				Resolution: 12,
+			},
+		}
+		if err := ioctlUIABSSETUP(file.Fd(), &abs); err != nil {
+			t.Fatalf("UI_ABS_SETUP: %v", err)
+		}
+	})
+	t.Run("dev-setup", func(t *testing.T) {
+		var setup uinputSetup
+		setup.ID = evdev.InputID{BusType: 0x18, Vendor: 0x06cb, Product: 0xcdea, Version: 0x0100}
+		copy(setup.Name[:], "wheelpad-test-virtual")
+		if err := ioctlUIDEVSETUP(file.Fd(), &setup); err != nil {
+			t.Fatalf("UI_DEV_SETUP: %v", err)
+		}
+	})
 }

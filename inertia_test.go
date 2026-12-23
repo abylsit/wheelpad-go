@@ -166,3 +166,75 @@ func TestScaleHorizontal(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigNormalize(t *testing.T) {
+	cfg := Config{
+		Wheelpad: WheelpadConfig{
+			Sensitivity: 0,
+			HiresStep:   -5,
+		},
+		Speed: SpeedConfig{
+			Thresholds: []Threshold{
+				{Velocity: 2.0, Multiplier: 2},
+				{Velocity: 8.0, Multiplier: 4},
+				{Velocity: 4.0, Multiplier: 3},
+			},
+		},
+		Inertia: InertiaConfig{
+			Friction: 1.05,
+			Interval: 0,
+		},
+	}
+	cfg.Normalize()
+
+	if cfg.Wheelpad.Sensitivity != 0.3 {
+		t.Fatalf("Sensitivity = %v, want 0.3", cfg.Wheelpad.Sensitivity)
+	}
+	if cfg.Wheelpad.HiresStep != 60 {
+		t.Fatalf("HiresStep = %d, want 60", cfg.Wheelpad.HiresStep)
+	}
+	if cfg.Inertia.Friction != 0.999 {
+		t.Fatalf("Friction = %v, want 0.999", cfg.Inertia.Friction)
+	}
+	if cfg.Inertia.Interval != 0.016 {
+		t.Fatalf("Interval = %v, want 0.016", cfg.Inertia.Interval)
+	}
+	wantOrder := []float64{8.0, 4.0, 2.0}
+	for i, w := range wantOrder {
+		if cfg.Speed.Thresholds[i].Velocity != w {
+			t.Fatalf("threshold[%d].Velocity = %v, want %v", i, cfg.Speed.Thresholds[i].Velocity, w)
+		}
+	}
+
+	cfg.Inertia.Friction = -0.2
+	cfg.Normalize()
+	if cfg.Inertia.Friction != 0 {
+		t.Fatalf("negative Friction = %v, want 0", cfg.Inertia.Friction)
+	}
+}
+
+func TestHorizontalInertiaStopsBeforeLateClicks(t *testing.T) {
+	// With hiresStep=10 and velocity=1.0 at 16ms interval:
+	// step = 5 units/tick = 312.5 units/s < 400 units/s (120 / 0.30s),
+	// so run() must exit on the first tick without calling writeScrollContext.
+	engine := &InertiaEngine{
+		enabled:      true,
+		friction:     0.985,
+		minVelocity:  0.1,
+		stopVelocity: 0.05,
+		interval:     2 * time.Millisecond,
+		writeMutex:   &sync.Mutex{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.run(ctx, 0.2, 1, true, 10)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("horizontal inertia did not stop cleanly before timeout")
+	}
+}

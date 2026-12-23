@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -13,18 +12,20 @@ import (
 
 const (
 	uinputMaxNameSize = 80
-	absSize           = 64
 )
 
-// uinputUserDevice matches the C struct uinput_user_device / evdev.UinputUserDevice layout
-type uinputUserDevice struct {
-	Name       [uinputMaxNameSize]byte
-	ID         evdev.InputID
-	EffectsMax uint32
-	Absmax     [absSize]int32
-	Absmin     [absSize]int32
-	Absfuzz    [absSize]int32
-	Absflat    [absSize]int32
+// uinputSetup matches the Linux C struct uinput_setup layout (92 bytes on x86_64).
+type uinputSetup struct {
+	ID           evdev.InputID
+	Name         [uinputMaxNameSize]byte
+	FFEffectsMax uint32
+}
+
+// uinputAbsSetup matches the Linux C struct uinput_abs_setup layout (28 bytes on x86_64).
+type uinputAbsSetup struct {
+	Code    uint16
+	_       uint16
+	Absinfo evdev.AbsInfo
 }
 
 // VirtualDevice wraps the newly created /dev/uinput descriptor to write events
@@ -128,6 +129,16 @@ func ioctlUISETPROPBIT(fd uintptr, prop uintptr) error {
 	return doIoctl(fd, code, prop)
 }
 
+func ioctlUIDEVSETUP(fd uintptr, setup *uinputSetup) error {
+	code := ioctlMakeCode(ioctlDirWrite, 'U', 3, unsafe.Sizeof(*setup))
+	return doIoctl(fd, code, uintptr(unsafe.Pointer(setup)))
+}
+
+func ioctlUIABSSETUP(fd uintptr, setup *uinputAbsSetup) error {
+	code := ioctlMakeCode(ioctlDirWrite, 'U', 4, unsafe.Sizeof(*setup))
+	return doIoctl(fd, code, uintptr(unsafe.Pointer(setup)))
+}
+
 func ioctlUIDEVCREATE(fd uintptr) error {
 	code := ioctlMakeCode(ioctlDirNone, 'U', 1, 0)
 	return doIoctl(fd, code, 0)
@@ -201,33 +212,28 @@ func CloneDeviceCustom(name string, dev *evdev.InputDevice) (*VirtualDevice, err
 		return nil, fmt.Errorf("failed to get physical device ID: %w", err)
 	}
 
-	// 4. Populate uinputUserDevice structure with proper ABS ranges
-	var uidev uinputUserDevice
-	copy(uidev.Name[:], []byte(name))
-	uidev.ID = id
-
+	// 4. Configure ABS axis ranges including physical Resolution via UI_ABS_SETUP
 	absInfos, err := dev.AbsInfos()
 	if err == nil {
 		for code, info := range absInfos {
-			if code < absSize {
-				uidev.Absmax[code] = info.Maximum
-				uidev.Absmin[code] = info.Minimum
-				uidev.Absfuzz[code] = info.Fuzz
-				uidev.Absflat[code] = info.Flat
+			absSetup := uinputAbsSetup{
+				Code:    uint16(code),
+				Absinfo: info,
+			}
+			if err := ioctlUIABSSETUP(fd, &absSetup); err != nil {
+				deviceFile.Close()
+				return nil, fmt.Errorf("failed to invoke UI_ABS_SETUP for axis %d: %w", code, err)
 			}
 		}
 	}
 
-	// 5. Serialize and write the device definition struct to uinput
-	var buf bytes.Buffer
-	if err := binary.Write(&buf, binary.LittleEndian, uidev); err != nil {
+	// 5. Configure device name and ID via UI_DEV_SETUP
+	var setup uinputSetup
+	setup.ID = id
+	copy(setup.Name[:], []byte(name))
+	if err := ioctlUIDEVSETUP(fd, &setup); err != nil {
 		deviceFile.Close()
-		return nil, fmt.Errorf("failed to serialize uidev: %w", err)
-	}
-
-	if _, err := deviceFile.Write(buf.Bytes()); err != nil {
-		deviceFile.Close()
-		return nil, fmt.Errorf("failed to write uidev struct to /dev/uinput: %w", err)
+		return nil, fmt.Errorf("failed to invoke UI_DEV_SETUP: %w", err)
 	}
 
 	// 6. Request device creation

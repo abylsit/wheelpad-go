@@ -16,6 +16,14 @@ const inertiaReleaseTimeout = 100 * time.Millisecond
 // Angle changes smaller than this (radians) are sensor jitter from a resting finger.
 const restJitter = 0.02
 
+// velocityWindow is the rolling window used to smooth angular velocity.
+const velocityWindow = 60 * time.Millisecond
+
+type angleSample struct {
+	at    time.Time
+	delta float64
+}
+
 type slotState struct {
 	active bool
 	x, y   int
@@ -30,7 +38,9 @@ type WheelpadDaemon struct {
 	vScroll *evdev.InputDevice
 	inertia *InertiaEngine
 
-	writeMutex *sync.Mutex
+	writeMutex  *sync.Mutex
+	cleanupOnce sync.Once
+	closed      bool
 
 	buffer []evdev.InputEvent
 
@@ -53,8 +63,14 @@ type WheelpadDaemon struct {
 	currentX int
 	currentY int
 
-	slot  int
-	slots [maxSlots]slotState
+	slot           int
+	primarySlot    int
+	hasMT          bool
+	slots          [maxSlots]slotState
+	scrollAccum    float64
+	scrollMoved    bool
+	prevHorizontal bool
+	velSamples     []angleSample
 
 	scrollSign int32
 }
@@ -137,8 +153,9 @@ func NewWheelpadDaemon(devicePath string, cfg Config) (*WheelpadDaemon, error) {
 		lastHorizontal:      false,
 		lastAngularVelocity: 0.0,
 
-		currentX: cfg.Wheelpad.CenterX,
-		currentY: cfg.Wheelpad.CenterY,
+		currentX:    cfg.Wheelpad.CenterX,
+		currentY:    cfg.Wheelpad.CenterY,
+		primarySlot: -1,
 
 		scrollSign: scrollSign,
 	}
@@ -148,13 +165,38 @@ func NewWheelpadDaemon(devicePath string, cfg Config) (*WheelpadDaemon, error) {
 	return daemon, nil
 }
 
-// Cleanup releases grabs and closes both virtual and physical devices.
+// Cleanup releases grabs and closes both virtual and physical devices safely.
 func (d *WheelpadDaemon) Cleanup() {
-	d.inertia.Stop()
-	d.pad.Ungrab()
-	d.vPad.Close()
-	d.vScroll.Close()
-	d.pad.Close()
+	d.cleanupOnce.Do(func() {
+		if d.inertia != nil {
+			d.inertia.Stop()
+		}
+		if d.pad != nil {
+			d.pad.Ungrab()
+		}
+		if d.writeMutex != nil {
+			d.writeMutex.Lock()
+			d.closed = true
+			if d.vPad != nil {
+				d.vPad.Close()
+			}
+			if d.vScroll != nil {
+				d.vScroll.Close()
+			}
+			d.writeMutex.Unlock()
+		} else {
+			d.closed = true
+			if d.vPad != nil {
+				d.vPad.Close()
+			}
+			if d.vScroll != nil {
+				d.vScroll.Close()
+			}
+		}
+		if d.pad != nil {
+			d.pad.Close()
+		}
+	})
 }
 
 // Run starts the main read loop.
@@ -186,6 +228,7 @@ func (d *WheelpadDaemon) updatePosition(event *evdev.InputEvent) {
 			d.slot = int(event.Value)
 		}
 	case evdev.ABS_MT_TRACKING_ID:
+		d.hasMT = true
 		d.slots[d.slot].active = event.Value >= 0
 	case evdev.ABS_MT_POSITION_X:
 		d.slots[d.slot].x = int(event.Value)
@@ -195,13 +238,22 @@ func (d *WheelpadDaemon) updatePosition(event *evdev.InputEvent) {
 }
 
 // primaryPosition follows the lowest active slot so a second finger never hijacks the angle.
+// Switching to a different slot resets the angle baseline to avoid a jump spike on lift.
 func (d *WheelpadDaemon) primaryPosition() {
-	for _, s := range d.slots {
+	for i, s := range d.slots {
 		if s.active {
+			if i != d.primarySlot {
+				d.primarySlot = i
+				d.hasLastAngle = false
+				d.scrollAccum = 0
+				d.scrollMoved = false
+				d.velSamples = d.velSamples[:0]
+			}
 			d.currentX, d.currentY = s.x, s.y
 			return
 		}
 	}
+	d.primarySlot = -1
 }
 
 func (d *WheelpadDaemon) processFrame() {
@@ -240,6 +292,10 @@ func (d *WheelpadDaemon) detectTouchChange() bool {
 					d.lastTime = time.Now()
 					d.lastMoveAngle, d.lastMoveTime = d.lastAngle, d.lastTime
 					d.lastAngularVelocity = 0.0
+					d.scrollAccum = 0
+					d.scrollMoved = false
+					d.velSamples = d.velSamples[:0]
+					d.prevHorizontal = d.fingerCount >= 2
 					logDebug("スクロールモード開始")
 				} else {
 					d.scrollMode = false
@@ -259,10 +315,18 @@ func (d *WheelpadDaemon) detectTouchChange() bool {
 					)
 					d.scrollMode = false
 					d.hasLastAngle = false
+					d.primarySlot = -1
+					d.scrollAccum = 0
+					d.scrollMoved = false
+					d.velSamples = d.velSamples[:0]
 					d.buffer = d.buffer[:0]
 					return true
 				}
 				d.scrollMode = false
+				d.primarySlot = -1
+				d.scrollAccum = 0
+				d.scrollMoved = false
+				d.velSamples = d.velSamples[:0]
 			}
 		}
 	}
@@ -276,21 +340,100 @@ func (d *WheelpadDaemon) releaseVelocity(now time.Time) float64 {
 	if d.lastMoveTime.IsZero() || now.Sub(d.lastMoveTime) >= inertiaReleaseTimeout {
 		return 0
 	}
+	if len(d.velSamples) > 0 {
+		v, dirSign := d.smoothedVelocity(now)
+		if dirSign != 0 {
+			var raw int32 = 1
+			if dirSign > 0 {
+				raw = -1
+			}
+			d.lastDirection = raw * d.scrollSign
+		}
+		return v
+	}
 	return d.lastAngularVelocity
 }
 
+func (d *WheelpadDaemon) recordAngleSample(now time.Time, delta float64) {
+	d.velSamples = append(d.velSamples, angleSample{at: now, delta: delta})
+	cutoff := now.Add(-velocityWindow)
+	drop := 0
+	for drop < len(d.velSamples) && d.velSamples[drop].at.Before(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		copy(d.velSamples, d.velSamples[drop:])
+		d.velSamples = d.velSamples[:len(d.velSamples)-drop]
+	}
+}
+
+func (d *WheelpadDaemon) smoothedVelocity(now time.Time) (speed float64, dirSign float64) {
+	cutoff := now.Add(-velocityWindow)
+	drop := 0
+	for drop < len(d.velSamples) && d.velSamples[drop].at.Before(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		copy(d.velSamples, d.velSamples[drop:])
+		d.velSamples = d.velSamples[:len(d.velSamples)-drop]
+	}
+	if len(d.velSamples) == 0 {
+		return 0, 0
+	}
+	var sum float64
+	for _, s := range d.velSamples {
+		sum += s.delta
+	}
+	dt := now.Sub(d.velSamples[0].at).Seconds()
+	if dt < 0.016 {
+		dt = 0.016
+	}
+	if sum > 0 {
+		dirSign = 1
+	} else if sum < 0 {
+		dirSign = -1
+	}
+	return math.Abs(sum) / dt, dirSign
+}
+
 func (d *WheelpadDaemon) detectFingerCount() {
+	if d.hasMT {
+		count := 0
+		for _, s := range d.slots {
+			if s.active {
+				count++
+			}
+		}
+		d.fingerCount = count
+		return
+	}
+	var fingerDown bool
+	if d.fingerCount == 1 {
+		fingerDown = true
+	}
 	for _, e := range d.buffer {
 		if e.Type == evdev.EV_KEY {
 			if e.Code == evdev.BTN_TOOL_FINGER {
 				if e.Value != 0 {
-					d.fingerCount = 1
+					fingerDown = true
+					if d.fingerCount < 2 {
+						d.fingerCount = 1
+					}
 				} else {
-					d.fingerCount = 0
+					fingerDown = false
+					if d.fingerCount < 2 {
+						d.fingerCount = 0
+					}
 				}
 			} else if e.Code == evdev.BTN_TOOL_DOUBLETAP {
 				if e.Value != 0 {
 					d.fingerCount = 2
+				} else if d.fingerCount >= 2 {
+					if fingerDown {
+						d.fingerCount = 1
+					} else {
+						d.fingerCount = 0
+					}
 				}
 			}
 		}
@@ -308,6 +451,9 @@ func (d *WheelpadDaemon) handleScroll() {
 		d.hasLastAngle = true
 		d.lastTime = now
 		d.lastMoveAngle, d.lastMoveTime = currentAngle, now
+		d.scrollAccum = 0
+		d.scrollMoved = false
+		d.velSamples = d.velSamples[:0]
 		return
 	}
 
@@ -317,38 +463,66 @@ func (d *WheelpadDaemon) handleScroll() {
 
 	angleDiff := normalizeAngle(currentAngle - d.lastAngle)
 
-	if math.Abs(angleDiff) < d.cfgWp.Sensitivity {
-		return
+	if !d.scrollMoved {
+		if math.Abs(angleDiff) < restJitter {
+			return
+		}
+		d.scrollMoved = true
 	}
-
-	dt := now.Sub(d.lastTime).Seconds()
-	var angularVelocity float64
-	if dt > 0 {
-		angularVelocity = math.Abs(angleDiff) / dt
-	}
-
-	multiplier := calcSpeedMultiplier(angularVelocity, d.cfgSpeed.Thresholds)
-
-	var rawDirection int32 = 1
-	if angleDiff > 0 {
-		rawDirection = -1
-	}
-
-	direction := rawDirection * d.scrollSign
-	hiresValue := direction * d.cfgWp.HiresStep * multiplier
-	horizontal := d.fingerCount >= 2
-
-	d.lastDirection = direction
-	d.lastHorizontal = horizontal
-	d.lastAngularVelocity = angularVelocity
-
-	d.inertia.writeScroll(hiresValue, horizontal)
 
 	d.lastAngle = currentAngle
 	d.lastTime = now
+
+	if angleDiff == 0 {
+		return
+	}
+
+	horizontal := d.fingerCount >= 2
+	if horizontal != d.prevHorizontal {
+		d.scrollAccum = 0
+		d.velSamples = d.velSamples[:0]
+		d.prevHorizontal = horizontal
+	}
+
+	d.recordAngleSample(now, angleDiff)
+	angularVelocity, _ := d.smoothedVelocity(now)
+	mult := calcSmoothSpeedMultiplier(angularVelocity, d.cfgSpeed.Thresholds)
+
+	if d.cfgWp.Sensitivity <= 0 || d.cfgWp.HiresStep <= 0 {
+		return
+	}
+
+	hiresPerRad := float64(d.cfgWp.HiresStep) / d.cfgWp.Sensitivity
+	var rawSign float64 = 1
+	if angleDiff > 0 {
+		rawSign = -1
+	}
+
+	d.scrollAccum += rawSign * float64(d.scrollSign) * math.Abs(angleDiff) * hiresPerRad * mult
+	emit := int32(math.Trunc(d.scrollAccum))
+	if emit != 0 {
+		d.scrollAccum -= float64(emit)
+		var dir int32 = 1
+		if emit < 0 {
+			dir = -1
+		}
+		d.lastDirection = dir
+		d.lastHorizontal = horizontal
+		d.lastAngularVelocity = angularVelocity
+		if d.inertia != nil {
+			d.inertia.writeScroll(emit, horizontal)
+		}
+	}
 }
 
 func (d *WheelpadDaemon) forwardEvents() {
+	if d.writeMutex != nil {
+		d.writeMutex.Lock()
+		defer d.writeMutex.Unlock()
+	}
+	if d.closed || d.vPad == nil {
+		return
+	}
 	for _, e := range d.buffer {
 		// Forward regular touchpad inputs to the virtual touchpad
 		d.vPad.WriteOne(&e)
@@ -362,6 +536,47 @@ func normalizeAngle(diff float64) float64 {
 		diff += 2 * math.Pi
 	}
 	return diff
+}
+
+func calcSmoothSpeedMultiplier(angularVelocity float64, thresholds []Threshold) float64 {
+	if angularVelocity <= 0 || len(thresholds) == 0 {
+		return 1.0
+	}
+	// Walk thresholds in ascending velocity order regardless of input order.
+	points := make([]Threshold, 0, len(thresholds))
+	for _, t := range thresholds {
+		if t.Velocity > 0 {
+			points = append(points, t)
+		}
+	}
+	if len(points) == 0 {
+		return 1.0
+	}
+	// Insertion sort ascending (threshold lists are tiny).
+	for i := 1; i < len(points); i++ {
+		key := points[i]
+		j := i - 1
+		for j >= 0 && points[j].Velocity > key.Velocity {
+			points[j+1] = points[j]
+			j--
+		}
+		points[j+1] = key
+	}
+
+	prevV, prevM := 0.0, 1.0
+	for _, p := range points {
+		curV, curM := p.Velocity, float64(p.Multiplier)
+		if angularVelocity <= curV {
+			span := curV - prevV
+			if span <= 0 {
+				return curM
+			}
+			frac := (angularVelocity - prevV) / span
+			return prevM + frac*(curM-prevM)
+		}
+		prevV, prevM = curV, curM
+	}
+	return prevM
 }
 
 func calcSpeedMultiplier(angularVelocity float64, thresholds []Threshold) int32 {

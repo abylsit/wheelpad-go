@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -79,6 +80,27 @@ func NewDefaultConfig() Config {
 	}
 }
 
+// Normalize validates and clamps config values and sorts speed thresholds descending.
+func (cfg *Config) Normalize() {
+	sort.Slice(cfg.Speed.Thresholds, func(i, j int) bool {
+		return cfg.Speed.Thresholds[i].Velocity > cfg.Speed.Thresholds[j].Velocity
+	})
+	if cfg.Inertia.Friction >= 1.0 {
+		cfg.Inertia.Friction = 0.999
+	} else if cfg.Inertia.Friction < 0 {
+		cfg.Inertia.Friction = 0
+	}
+	if cfg.Inertia.Interval <= 0 {
+		cfg.Inertia.Interval = 0.016
+	}
+	if cfg.Wheelpad.Sensitivity <= 0 {
+		cfg.Wheelpad.Sensitivity = 0.3
+	}
+	if cfg.Wheelpad.HiresStep <= 0 {
+		cfg.Wheelpad.HiresStep = 60
+	}
+}
+
 // expandPath resolves paths containing tilde (~) to the user's home directory.
 func expandPath(path string) string {
 	if strings.HasPrefix(path, "~") {
@@ -104,9 +126,13 @@ func LoadConfig(configPath string) (Config, error) {
 				return cfg, err
 			}
 			err = toml.Unmarshal(data, &cfg)
+			if err == nil {
+				cfg.Normalize()
+			}
 			return cfg, err
 		}
 		logWarn("指定された設定ファイルが見つかりません: %s (デフォルト値を使用)", path)
+		cfg.Normalize()
 		return cfg, nil
 	}
 
@@ -122,10 +148,14 @@ func LoadConfig(configPath string) (Config, error) {
 				return cfg, err
 			}
 			err = toml.Unmarshal(data, &cfg)
+			if err == nil {
+				cfg.Normalize()
+			}
 			return cfg, err
 		}
 	}
 
 	logInfo("設定ファイルなし — デフォルト値を使用")
+	cfg.Normalize()
 	return cfg, nil
 }

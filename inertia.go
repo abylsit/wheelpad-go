@@ -105,26 +105,35 @@ func (ie *InertiaEngine) stoppingVelocity() float64 {
 	return ie.minVelocity
 }
 
-// run performs the periodic scroll events, slowing down over time.
+// run performs the periodic scroll events with fractional accumulation and rate-independent decay.
 func (ie *InertiaEngine) run(ctx context.Context, velocity float64, direction int32, horizontal bool, hiresStep int32) {
 	ticker := time.NewTicker(ie.interval)
 	defer ticker.Stop()
 
 	// Older configs retain their original stopping threshold.
 	stopVelocity := ie.stoppingVelocity()
+	refScale := ie.interval.Seconds() / 0.016
+	decay := math.Pow(ie.friction, refScale)
+	var accum float64
+
 	for velocity > stopVelocity {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			hiresValue := direction * int32(float64(hiresStep)*(velocity/2.0))
-			if abs(hiresValue) < 1 {
-				hiresValue = direction
+			step := float64(hiresStep) * (velocity / 2.0) * refScale
+			// Stop horizontal glides before clicks drift more than 300ms apart.
+			if horizontal && step/ie.interval.Seconds() < 120.0/0.30 {
+				return
+			}
+			accum += step
+			emit := int32(math.Floor(accum))
+			if emit > 0 {
+				accum -= float64(emit)
+				ie.writeScrollContext(ctx, direction*emit, horizontal)
 			}
 
-			ie.writeScrollContext(ctx, hiresValue, horizontal)
-
-			velocity *= ie.friction
+			velocity *= decay
 		}
 	}
 }
