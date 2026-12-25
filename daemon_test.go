@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -212,5 +213,237 @@ func TestBrakingReducesReleaseVelocity(t *testing.T) {
 	// Expected: (0.03+0.02+0.01) / 0.04 = 1.5 rad/s (far lower than the stale 0.8 rad spike).
 	if got < 1.4 || got > 1.6 {
 		t.Fatalf("got %v rad/s, want ~1.5 rad/s", got)
+	}
+}
+
+// contact is one finger at an angle on a radius-235 circle; the zero value is lifted.
+type contact struct {
+	down  bool
+	angle float64
+}
+
+func newTwoFingerDaemon() *WheelpadDaemon {
+	return &WheelpadDaemon{
+		cfgWp: WheelpadConfig{
+			CenterX: 264, CenterY: 264, Deadzone: 195, Sensitivity: 0.05, HiresStep: 8,
+		},
+		primarySlot: -1,
+		scrollSign:  1,
+	}
+}
+
+// touchFrame feeds one multitouch report through the daemon as the kernel would send it.
+func touchFrame(d *WheelpadDaemon, contacts ...contact) {
+	send := func(ty evdev.EvType, code evdev.EvCode, value int32) {
+		e := evdev.InputEvent{Type: ty, Code: code, Value: value}
+		d.buffer = append(d.buffer, e)
+		d.updatePosition(&e)
+	}
+	before, after := 0, 0
+	for i, c := range contacts {
+		wasDown := d.slots[i].active
+		if wasDown {
+			before++
+		}
+		send(evdev.EV_ABS, evdev.ABS_MT_SLOT, int32(i))
+		if !c.down {
+			if wasDown {
+				send(evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, -1)
+			}
+			continue
+		}
+		after++
+		if !wasDown {
+			send(evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, int32(100+i))
+		}
+		send(evdev.EV_ABS, evdev.ABS_MT_POSITION_X, int32(math.Round(264+235*math.Cos(c.angle))))
+		send(evdev.EV_ABS, evdev.ABS_MT_POSITION_Y, int32(math.Round(264+235*math.Sin(c.angle))))
+	}
+	if before == 0 && after > 0 {
+		send(evdev.EV_KEY, evdev.BTN_TOUCH, 1)
+	} else if before > 0 && after == 0 {
+		send(evdev.EV_KEY, evdev.BTN_TOUCH, 0)
+	}
+	d.processFrame()
+	d.buffer = d.buffer[:0]
+}
+
+// land starts a gesture. The engine is only present for that frame, because
+// scrolling with one would write to a device the tests do not have.
+func land(d *WheelpadDaemon, contacts ...contact) {
+	d.inertia = &InertiaEngine{}
+	touchFrame(d, contacts...)
+	d.inertia = nil
+}
+
+func TestEitherFingerScrollsWhileOtherRests(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mover int
+		step  float64
+		want  int32
+	}{
+		{"first finger moves", 0, 0.03, -1},
+		{"second finger moves", 1, 0.03, -1},
+		{"second finger moves back", 1, -0.03, 1},
+		{"second finger moves very slowly", 1, 0.006, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTwoFingerDaemon()
+			c := []contact{{true, 2.4}, {true, 0.8}}
+			land(d, c...)
+			for i := 0; i < 20; i++ {
+				c[tc.mover].angle += tc.step
+				// The resting finger still reports a little sensor noise.
+				c[1-tc.mover].angle += 0.004 * float64(1-2*(i%2))
+				touchFrame(d, c...)
+			}
+			if d.primarySlot != tc.mover {
+				t.Fatalf("following finger %d, want %d", d.primarySlot, tc.mover)
+			}
+			if !d.lastHorizontal || d.lastDirection != tc.want {
+				t.Fatalf("horizontal=%v direction=%d, want true %d", d.lastHorizontal, d.lastDirection, tc.want)
+			}
+		})
+	}
+}
+
+func TestCirclingTogetherKeepsOneSource(t *testing.T) {
+	d := newTwoFingerDaemon()
+	a := contact{true, 2.4}
+	b := contact{true, 0.8}
+	land(d, a, b)
+	for i := 0; i < 20; i++ {
+		a.angle += 0.03
+		b.angle += 0.035
+		touchFrame(d, a, b)
+		if d.primarySlot != 0 {
+			t.Fatalf("frame %d: source jumped to finger %d", i, d.primarySlot)
+		}
+	}
+}
+
+func TestFingerInsideDeadzoneNeverTakesOver(t *testing.T) {
+	d := newTwoFingerDaemon()
+	land(d, contact{true, 2.4})
+	d.slots[1] = slotState{active: true, fresh: true, x: 274, y: 264}
+	touchFrame(d, contact{true, 2.4})
+	d.slots[1].x, d.slots[1].y = 264, 274 // a quarter turn, right next to the center
+	touchFrame(d, contact{true, 2.4})
+	if d.primarySlot != 0 {
+		t.Fatalf("following finger %d, want 0", d.primarySlot)
+	}
+}
+
+func TestLiftingOneFingerKeepsAxis(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		verticalFrames int
+		wantHorizontal bool
+	}{
+		{"sideways from the start", 0, true},
+		{"began as a vertical scroll", 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTwoFingerDaemon()
+			a := contact{true, 2.4}
+			b := contact{true, 0.8}
+			land(d, a)
+			for i := 0; i < tc.verticalFrames; i++ {
+				a.angle += 0.05
+				touchFrame(d, a)
+			}
+			for i := 0; i < 10; i++ {
+				a.angle += 0.05
+				touchFrame(d, a, b)
+			}
+			if !d.lastHorizontal {
+				t.Fatal("two fingers did not scroll sideways")
+			}
+			for i := 0; i < 10; i++ {
+				a.angle += 0.05
+				touchFrame(d, a, contact{})
+			}
+			if d.lastHorizontal != tc.wantHorizontal {
+				t.Fatalf("horizontal=%v, want %v", d.lastHorizontal, tc.wantHorizontal)
+			}
+		})
+	}
+}
+
+func TestScrollingFingerLiftsBeforeRestingOne(t *testing.T) {
+	rest := contact{true, 2.4}
+	setup := func(moved time.Duration) (*WheelpadDaemon, *InertiaEngine) {
+		d := newTwoFingerDaemon()
+		land(d, rest, contact{true, 0.8})
+		now := time.Now()
+		d.primarySlot = 1
+		d.lastHorizontal = true
+		d.lastAngularVelocity = 8
+		d.lastMoveTime = now.Add(-moved)
+		d.velSamples = []angleSample{{now.Add(-moved - 20*time.Millisecond), 0.1}, {now.Add(-moved), 0.1}}
+		// The hour-long interval keeps the glide from writing to a device.
+		engine := &InertiaEngine{enabled: true, minVelocity: 3, interval: time.Hour, writeMutex: &sync.Mutex{}}
+		d.inertia = engine
+		return d, engine
+	}
+
+	t.Run("flick glides on after the resting finger lifts", func(t *testing.T) {
+		d, engine := setup(0)
+		defer engine.Stop()
+		touchFrame(d, rest, contact{})
+		if engine.cancelFn == nil {
+			t.Fatal("flick did not start a glide")
+		}
+		touchFrame(d, contact{}, contact{})
+		if engine.cancelFn == nil {
+			t.Fatal("lifting the resting finger cancelled the glide")
+		}
+	})
+	t.Run("landing again stops the glide", func(t *testing.T) {
+		d, engine := setup(0)
+		defer engine.Stop()
+		touchFrame(d, rest, contact{})
+		touchFrame(d, rest, contact{true, 0.8})
+		if engine.cancelFn != nil {
+			t.Fatal("glide kept running under a new touch")
+		}
+	})
+	t.Run("stopped finger leaves no speed behind", func(t *testing.T) {
+		d, engine := setup(time.Second)
+		defer engine.Stop()
+		touchFrame(d, rest, contact{})
+		touchFrame(d, contact{}, contact{})
+		if engine.cancelFn != nil {
+			t.Fatal("stale speed started a glide")
+		}
+	})
+}
+
+func TestRestingFingerNeedsDeliberateTurnToTakeOver(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		shift float64
+		want  bool
+	}{
+		{"hand shifts during a flick", 0.1, false},
+		{"finger starts turning", 0.4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTwoFingerDaemon()
+			rest := contact{true, 2.4}
+			land(d, rest, contact{true, 0.8})
+			touchFrame(d, rest, contact{true, 1.0})
+			if d.primarySlot != 1 {
+				t.Fatalf("following finger %d, want 1", d.primarySlot)
+			}
+			for i := 0; i < 10; i++ {
+				rest.angle += tc.shift / 10
+				touchFrame(d, rest, contact{})
+			}
+			if d.scrollMoved != tc.want {
+				t.Fatalf("resting finger scrolls: %v, want %v", d.scrollMoved, tc.want)
+			}
+		})
 	}
 }

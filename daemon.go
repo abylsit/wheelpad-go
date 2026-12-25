@@ -24,9 +24,22 @@ type angleSample struct {
 	delta float64
 }
 
+// Vertical turning (radians) below which a gesture still counts as sideways from the start,
+// so the first finger settling before the second one lands does not matter.
+const settleTravel = 0.1
+
+// takeoverTravel is how far (radians) a resting finger must turn before it scrolls once the
+// scrolling finger lifted. Hands shift during a flick, and that must not cancel the glide.
+const takeoverTravel = 0.15
+
 type slotState struct {
 	active bool
+	fresh  bool // landed in the current frame
+	onRim  bool // landed outside the deadzone
 	x, y   int
+
+	// Angle at the start of the current comparison window, see followMovingFinger.
+	refAngle float64
 }
 
 type WheelpadDaemon struct {
@@ -71,6 +84,10 @@ type WheelpadDaemon struct {
 	scrollMoved    bool
 	prevHorizontal bool
 	velSamples     []angleSample
+
+	verticalTravel  float64
+	stickHorizontal bool
+	takeoverGuard   bool
 
 	scrollSign int32
 }
@@ -230,6 +247,7 @@ func (d *WheelpadDaemon) updatePosition(event *evdev.InputEvent) {
 	case evdev.ABS_MT_TRACKING_ID:
 		d.hasMT = true
 		d.slots[d.slot].active = event.Value >= 0
+		d.slots[d.slot].fresh = event.Value >= 0
 	case evdev.ABS_MT_POSITION_X:
 		d.slots[d.slot].x = int(event.Value)
 	case evdev.ABS_MT_POSITION_Y:
@@ -237,23 +255,124 @@ func (d *WheelpadDaemon) updatePosition(event *evdev.InputEvent) {
 	}
 }
 
-// primaryPosition follows the lowest active slot so a second finger never hijacks the angle.
+func (d *WheelpadDaemon) angleAt(x, y int) float64 {
+	return math.Atan2(float64(y-d.cfgWp.CenterY), float64(x-d.cfgWp.CenterX))
+}
+
+func (d *WheelpadDaemon) isOnRim(x, y int) bool {
+	return math.Hypot(float64(x-d.cfgWp.CenterX), float64(y-d.cfgWp.CenterY)) > d.cfgWp.Deadzone
+}
+
+// primaryPosition keeps following one finger until it lifts or another one takes over.
 // Switching to a different slot resets the angle baseline to avoid a jump spike on lift.
 func (d *WheelpadDaemon) primaryPosition() {
-	for i, s := range d.slots {
-		if s.active {
-			if i != d.primarySlot {
-				d.primarySlot = i
-				d.hasLastAngle = false
-				d.scrollAccum = 0
-				d.scrollMoved = false
-				d.velSamples = d.velSamples[:0]
+	landed := false
+	for i := range d.slots {
+		s := &d.slots[i]
+		if s.active && s.fresh {
+			landed = true
+			s.onRim = d.isOnRim(s.x, s.y)
+			if i == d.primarySlot {
+				d.primarySlot = -1 // lifted and replaced within one frame
 			}
-			d.currentX, d.currentY = s.x, s.y
+		}
+		s.fresh = false
+	}
+	if landed {
+		// With another finger still resting, BTN_TOUCH does not report this landing.
+		if d.inertia != nil {
+			d.inertia.Stop()
+		}
+		d.takeoverGuard = false
+		d.resetRefAngles()
+	}
+
+	if d.primarySlot < 0 || !d.slots[d.primarySlot].active {
+		next := d.lowestActiveSlot()
+		if next < 0 {
+			d.primarySlot = -1
 			return
 		}
+		if d.primarySlot >= 0 && d.scrollMode {
+			// The scrolling finger lifted while another one rests: a flick glides from here.
+			d.startGlide(time.Now())
+			d.lastAngularVelocity = 0
+			d.takeoverGuard = true
+		}
+		d.primarySlot = next
+		d.hasLastAngle = false
+		d.scrollAccum = 0
+		d.scrollMoved = false
+		d.velSamples = d.velSamples[:0]
+		d.resetRefAngles()
+	} else if d.scrollMode {
+		d.followMovingFinger()
 	}
-	d.primarySlot = -1
+	d.currentX, d.currentY = d.slots[d.primarySlot].x, d.slots[d.primarySlot].y
+}
+
+// lowestActiveSlot prefers fingers on the rim; angles near the center are meaningless.
+func (d *WheelpadDaemon) lowestActiveSlot() int {
+	fallback := -1
+	for i, s := range d.slots {
+		if s.active && s.onRim {
+			return i
+		}
+		if s.active && fallback < 0 {
+			fallback = i
+		}
+	}
+	return fallback
+}
+
+func (d *WheelpadDaemon) resetRefAngles() {
+	for i := range d.slots {
+		d.slots[i].refAngle = d.angleAt(d.slots[i].x, d.slots[i].y)
+	}
+}
+
+// followMovingFinger lets one finger rest on the rim while another one scrolls.
+// Travel is compared over a shared window that ends once any rim finger really moves:
+// a finger takes over only if it clearly out-turned the current one, so two fingers
+// circling together keep a single, steady source.
+func (d *WheelpadDaemon) followMovingFinger() {
+	travel := func(s slotState) float64 {
+		return math.Abs(normalizeAngle(d.angleAt(s.x, s.y) - s.refAngle))
+	}
+	own := travel(d.slots[d.primarySlot])
+	mover, moved := -1, 0.0
+	for i, s := range d.slots {
+		if i == d.primarySlot || !s.active || !s.onRim {
+			continue
+		}
+		if t := travel(s); t >= restJitter && t > moved {
+			mover, moved = i, t
+		}
+	}
+
+	if mover >= 0 && moved > 2*own {
+		d.primarySlot = mover
+		// Start from the window's angle so the movement that triggered this still scrolls.
+		d.lastAngle = d.slots[mover].refAngle
+		d.lastMoveAngle = d.lastAngle
+		d.hasLastAngle = true
+		d.scrollMoved = true
+		d.velSamples = d.velSamples[:0]
+	}
+	if mover >= 0 || own >= restJitter {
+		d.resetRefAngles()
+	}
+}
+
+// startGlide starts inertia at the release speed. Without any speed it leaves a glide
+// alone that began when the scrolling finger lifted ahead of the resting one.
+func (d *WheelpadDaemon) startGlide(now time.Time) {
+	velocity := d.releaseVelocity(now)
+	logDebug("スクロールモード終了、慣性トリガー: velocity=%.2f horizontal=%v", velocity, d.lastHorizontal)
+	if velocity == 0 || d.inertia == nil {
+		return
+	}
+	d.inertia.Trigger(velocity, d.lastDirection, d.lastHorizontal, d.cfgWp.HiresStep)
 }
 
 func (d *WheelpadDaemon) processFrame() {
@@ -271,9 +390,6 @@ func (d *WheelpadDaemon) processFrame() {
 }
 
 func (d *WheelpadDaemon) detectTouchChange() bool {
-	cx := float64(d.cfgWp.CenterX)
-	cy := float64(d.cfgWp.CenterY)
-
 	for _, e := range d.buffer {
 		if e.Type == evdev.EV_KEY && e.Code == evdev.BTN_TOUCH {
 			d.isTouching = e.Value == 1
@@ -283,11 +399,10 @@ func (d *WheelpadDaemon) detectTouchChange() bool {
 				// Cancel any active inertia when a new touch begins
 				d.inertia.Stop()
 
-				dist := math.Hypot(float64(d.currentX)-cx, float64(d.currentY)-cy)
-				logDebug("タッチ開始座標: X=%d, Y=%d, 中心距離=%.2f (デッドゾーン=%.2f)", d.currentX, d.currentY, dist, d.cfgWp.Deadzone)
-				if dist > d.cfgWp.Deadzone {
+				logDebug("タッチ開始座標: X=%d, Y=%d (デッドゾーン=%.2f)", d.currentX, d.currentY, d.cfgWp.Deadzone)
+				if d.isOnRim(d.currentX, d.currentY) {
 					d.scrollMode = true
-					d.lastAngle = math.Atan2(float64(d.currentY)-cy, float64(d.currentX)-cx)
+					d.lastAngle = d.angleAt(d.currentX, d.currentY)
 					d.hasLastAngle = true
 					d.lastTime = time.Now()
 					d.lastMoveAngle, d.lastMoveTime = d.lastAngle, d.lastTime
@@ -296,6 +411,8 @@ func (d *WheelpadDaemon) detectTouchChange() bool {
 					d.scrollMoved = false
 					d.velSamples = d.velSamples[:0]
 					d.prevHorizontal = d.fingerCount >= 2
+					d.verticalTravel = 0
+					d.stickHorizontal = false
 					logDebug("スクロールモード開始")
 				} else {
 					d.scrollMode = false
@@ -304,15 +421,8 @@ func (d *WheelpadDaemon) detectTouchChange() bool {
 			} else {
 				logDebug("タッチ終了: scrollMode=%v", d.scrollMode)
 				if d.scrollMode {
-					velocity := d.releaseVelocity(time.Now())
-					logDebug("スクロールモード終了、慣性トリガー: velocity=%.2f", velocity)
 					// Trigger inertia scrolling when fingers are lifted from scroll mode
-					d.inertia.Trigger(
-						velocity,
-						d.lastDirection,
-						d.lastHorizontal,
-						d.cfgWp.HiresStep,
-					)
+					d.startGlide(time.Now())
 					d.scrollMode = false
 					d.hasLastAngle = false
 					d.primarySlot = -1
@@ -441,9 +551,7 @@ func (d *WheelpadDaemon) detectFingerCount() {
 }
 
 func (d *WheelpadDaemon) handleScroll() {
-	cx := float64(d.cfgWp.CenterX)
-	cy := float64(d.cfgWp.CenterY)
-	currentAngle := math.Atan2(float64(d.currentY)-cy, float64(d.currentX)-cx)
+	currentAngle := d.angleAt(d.currentX, d.currentY)
 	now := time.Now()
 
 	if !d.hasLastAngle {
@@ -454,6 +562,17 @@ func (d *WheelpadDaemon) handleScroll() {
 		d.scrollAccum = 0
 		d.scrollMoved = false
 		d.velSamples = d.velSamples[:0]
+		return
+	}
+
+	if d.takeoverGuard {
+		if math.Abs(normalizeAngle(currentAngle-d.lastAngle)) < takeoverTravel {
+			return
+		}
+		// A deliberate turn: scroll from here instead of jumping by the guarded travel.
+		d.takeoverGuard = false
+		d.lastAngle, d.lastTime = currentAngle, now
+		d.lastMoveAngle, d.lastMoveTime = currentAngle, now
 		return
 	}
 
@@ -477,7 +596,13 @@ func (d *WheelpadDaemon) handleScroll() {
 		return
 	}
 
-	horizontal := d.fingerCount >= 2
+	// A gesture that began sideways stays sideways when one finger lifts early.
+	horizontal := d.fingerCount >= 2 || d.stickHorizontal
+	if !horizontal {
+		d.verticalTravel += math.Abs(angleDiff)
+	} else if d.verticalTravel < settleTravel {
+		d.stickHorizontal = true
+	}
 	if horizontal != d.prevHorizontal {
 		d.scrollAccum = 0
 		d.velSamples = d.velSamples[:0]
@@ -510,6 +635,8 @@ func (d *WheelpadDaemon) handleScroll() {
 		d.lastHorizontal = horizontal
 		d.lastAngularVelocity = angularVelocity
 		if d.inertia != nil {
+			// A glide may still run from a finger that lifted while this one stayed.
+			d.inertia.Stop()
 			d.inertia.writeScroll(emit, horizontal)
 		}
 	}

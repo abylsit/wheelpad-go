@@ -167,6 +167,13 @@ systemctl --user stop wheelpad.service
 systemctl --user start wheelpad.service
 ```
 
+### Horizontal scrolling with two fingers
+
+Put two fingers on the rim and turn either one, or both. The scroll follows the
+finger that is turning, so the other can simply rest. A gesture that starts
+sideways stays sideways until all fingers lift, and a flick glides even while the
+resting finger is still down. Landing another finger stops the glide.
+
 ### Compositor modifier / workspace-scroll integration
 
 `SIGUSR1` immediately cancels momentum and inhibits new glides. `SIGUSR2`
