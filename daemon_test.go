@@ -239,12 +239,17 @@ func touchFrame(d *WheelpadDaemon, contacts ...contact) {
 		d.buffer = append(d.buffer, e)
 		d.updatePosition(&e)
 	}
-	before, after := 0, 0
+	down := func() (count int) {
+		for _, s := range d.slots {
+			if s.active {
+				count++
+			}
+		}
+		return count
+	}
+	before := down()
 	for i, c := range contacts {
 		wasDown := d.slots[i].active
-		if wasDown {
-			before++
-		}
 		send(evdev.EV_ABS, evdev.ABS_MT_SLOT, int32(i))
 		if !c.down {
 			if wasDown {
@@ -252,13 +257,13 @@ func touchFrame(d *WheelpadDaemon, contacts ...contact) {
 			}
 			continue
 		}
-		after++
 		if !wasDown {
 			send(evdev.EV_ABS, evdev.ABS_MT_TRACKING_ID, int32(100+i))
 		}
 		send(evdev.EV_ABS, evdev.ABS_MT_POSITION_X, int32(math.Round(264+235*math.Cos(c.angle))))
 		send(evdev.EV_ABS, evdev.ABS_MT_POSITION_Y, int32(math.Round(264+235*math.Sin(c.angle))))
 	}
+	after := down()
 	if before == 0 && after > 0 {
 		send(evdev.EV_KEY, evdev.BTN_TOUCH, 1)
 	} else if before > 0 && after == 0 {
@@ -445,5 +450,103 @@ func TestRestingFingerNeedsDeliberateTurnToTakeOver(t *testing.T) {
 				t.Fatalf("resting finger scrolls: %v, want %v", d.scrollMoved, tc.want)
 			}
 		})
+	}
+}
+
+func TestDriftBetweenStrokesDoesNotScrollOnLanding(t *testing.T) {
+	d := newTwoFingerDaemon()
+	rest := contact{true, 2.4}
+	land(d, rest, contact{true, 0.8})
+	touchFrame(d, rest, contact{true, 1.0})
+	touchFrame(d, rest, contact{})
+	rest.angle += 0.1
+	touchFrame(d, rest, contact{})
+	touchFrame(d, rest, contact{true, 0.8})
+	touchFrame(d, rest, contact{true, 0.8})
+	if d.scrollMoved || d.scrollAccum != 0 {
+		t.Fatalf("landing scrolled by the resting finger's drift (accum %v)", d.scrollAccum)
+	}
+}
+
+// flicking returns a daemon whose finger in the given slot is mid-flick, with an engine
+// whose hour-long interval keeps a glide from writing to a device.
+func flicking(slot int, contacts ...contact) (*WheelpadDaemon, *InertiaEngine) {
+	d := newTwoFingerDaemon()
+	land(d, contacts...)
+	now := time.Now()
+	d.primarySlot = slot
+	d.lastAngularVelocity = 8
+	d.lastMoveTime = now
+	d.velSamples = []angleSample{{now.Add(-20 * time.Millisecond), 0.1}, {now, 0.1}}
+	engine := &InertiaEngine{enabled: true, minVelocity: 3, interval: time.Hour, writeMutex: &sync.Mutex{}}
+	d.inertia = engine
+	return d, engine
+}
+
+func TestLandingInTheFrameOfALiftDoesNotGlide(t *testing.T) {
+	a, b := contact{true, 2.4}, contact{true, 0.8}
+	for _, tc := range []struct {
+		name          string
+		flicker       int
+		before, after []contact
+	}{
+		{"third finger lands", 1, []contact{a, b, {}}, []contact{a, {}, {true, 0.4}}},
+		{"one finger swaps for another", 0, []contact{a, {}}, []contact{{}, b}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, engine := flicking(tc.flicker, tc.before...)
+			defer engine.Stop()
+			touchFrame(d, tc.after...)
+			if engine.cancelFn != nil || d.takeoverGuard {
+				t.Fatalf("glide=%v guard=%v, want neither", engine.cancelFn != nil, d.takeoverGuard)
+			}
+		})
+	}
+}
+
+func TestReplacedFingerDoesNotInheritSpeed(t *testing.T) {
+	d, engine := flicking(0, contact{true, 2.4})
+	defer engine.Stop()
+	// The slot gets a new tracking ID without a lift in between.
+	d.updatePosition(&evdev.InputEvent{Type: evdev.EV_ABS, Code: evdev.ABS_MT_SLOT, Value: 0})
+	d.updatePosition(&evdev.InputEvent{Type: evdev.EV_ABS, Code: evdev.ABS_MT_TRACKING_ID, Value: 500})
+	touchFrame(d, contact{true, 0.8})
+	touchFrame(d, contact{})
+	if engine.cancelFn != nil {
+		t.Fatal("a finger that never moved started a glide")
+	}
+}
+
+func TestCenterFingerNeverScrollsAfterRimFingerLifts(t *testing.T) {
+	d, engine := flicking(0, contact{true, 2.4})
+	defer engine.Stop()
+	d.slots[1] = slotState{active: true, x: 274, y: 264}
+	touchFrame(d, contact{})
+	if engine.cancelFn == nil {
+		t.Fatal("flick did not glide")
+	}
+	for _, p := range [][2]int{{264, 274}, {254, 264}, {264, 254}} {
+		d.slots[1].x, d.slots[1].y = p[0], p[1]
+		touchFrame(d, contact{})
+	}
+	if d.primarySlot != -1 || d.scrollMoved || engine.cancelFn == nil {
+		t.Fatalf("center finger took over: slot=%d scrolled=%v glide=%v", d.primarySlot, d.scrollMoved, engine.cancelFn != nil)
+	}
+}
+
+func TestBriefCenterTouchDoesNotLockSideways(t *testing.T) {
+	d := newTwoFingerDaemon()
+	a := contact{true, 2.4}
+	land(d, a)
+	d.slots[1] = slotState{active: true, x: 274, y: 264}
+	a.angle += 0.05
+	touchFrame(d, a)
+	d.slots[1].active = false
+	for i := 0; i < 5; i++ {
+		a.angle += 0.05
+		touchFrame(d, a)
+	}
+	if d.lastHorizontal {
+		t.Fatal("vertical scroll stayed sideways after a brief center touch")
 	}
 }

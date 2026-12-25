@@ -283,23 +283,27 @@ func (d *WheelpadDaemon) primaryPosition() {
 		if d.inertia != nil {
 			d.inertia.Stop()
 		}
-		d.takeoverGuard = false
+		if d.takeoverGuard {
+			// Forget what the resting finger drifted between strokes.
+			d.takeoverGuard = false
+			d.hasLastAngle = false
+		}
 		d.resetRefAngles()
 	}
 
 	if d.primarySlot < 0 || !d.slots[d.primarySlot].active {
-		next := d.lowestActiveSlot()
-		if next < 0 {
+		if d.lowestActiveSlot(false) < 0 {
 			d.primarySlot = -1
 			return
 		}
-		if d.primarySlot >= 0 && d.scrollMode {
+		if d.primarySlot >= 0 && d.scrollMode && !landed {
 			// The scrolling finger lifted while another one rests: a flick glides from here.
 			d.startGlide(time.Now())
-			d.lastAngularVelocity = 0
 			d.takeoverGuard = true
 		}
-		d.primarySlot = next
+		// A scroll gesture without a rim finger left has nothing to follow.
+		d.primarySlot = d.lowestActiveSlot(d.scrollMode)
+		d.lastAngularVelocity = 0
 		d.hasLastAngle = false
 		d.scrollAccum = 0
 		d.scrollMoved = false
@@ -308,21 +312,30 @@ func (d *WheelpadDaemon) primaryPosition() {
 	} else if d.scrollMode {
 		d.followMovingFinger()
 	}
-	d.currentX, d.currentY = d.slots[d.primarySlot].x, d.slots[d.primarySlot].y
+	if d.primarySlot >= 0 {
+		d.currentX, d.currentY = d.slots[d.primarySlot].x, d.slots[d.primarySlot].y
+	}
 }
 
-// lowestActiveSlot prefers fingers on the rim; angles near the center are meaningless.
-func (d *WheelpadDaemon) lowestActiveSlot() int {
-	fallback := -1
+// lowestActiveSlot returns -1 without a match. Angles near the center are meaningless,
+// so scrolling only considers fingers that landed on the rim.
+func (d *WheelpadDaemon) lowestActiveSlot(rimOnly bool) int {
 	for i, s := range d.slots {
-		if s.active && s.onRim {
+		if s.active && (s.onRim || !rimOnly) {
 			return i
 		}
-		if s.active && fallback < 0 {
-			fallback = i
+	}
+	return -1
+}
+
+func (d *WheelpadDaemon) rimFingers() int {
+	count := 0
+	for _, s := range d.slots {
+		if s.active && s.onRim {
+			count++
 		}
 	}
-	return fallback
+	return count
 }
 
 func (d *WheelpadDaemon) resetRefAngles() {
@@ -383,7 +396,9 @@ func (d *WheelpadDaemon) processFrame() {
 	}
 
 	if d.scrollMode && d.isTouching {
-		d.handleScroll()
+		if d.primarySlot >= 0 {
+			d.handleScroll()
+		}
 	} else if !d.scrollMode {
 		d.forwardEvents()
 	}
@@ -600,7 +615,7 @@ func (d *WheelpadDaemon) handleScroll() {
 	horizontal := d.fingerCount >= 2 || d.stickHorizontal
 	if !horizontal {
 		d.verticalTravel += math.Abs(angleDiff)
-	} else if d.verticalTravel < settleTravel {
+	} else if d.verticalTravel < settleTravel && d.rimFingers() >= 2 {
 		d.stickHorizontal = true
 	}
 	if horizontal != d.prevHorizontal {
