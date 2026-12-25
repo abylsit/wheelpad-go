@@ -238,3 +238,27 @@ func TestHorizontalInertiaStopsBeforeLateClicks(t *testing.T) {
 		t.Fatal("horizontal inertia did not stop cleanly before timeout")
 	}
 }
+
+func TestHorizontalGlideFollowsGainAndFriction(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		gain, horizontalFriction float64
+		wantStep, wantFriction   float64
+	}{
+		{"unset keeps vertical behavior", 0, 0, 20, 0.985},
+		{"gain and friction apply", 6, 0.95, 120, 0.95},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ie := &InertiaEngine{friction: 0.985, horizontalGain: tc.gain, horizontalFriction: tc.horizontalFriction}
+			if got := ie.glideStep(5, true, 8); got != tc.wantStep {
+				t.Fatalf("horizontal step %v, want %v", got, tc.wantStep)
+			}
+			if got := ie.glideFriction(true); got != tc.wantFriction {
+				t.Fatalf("horizontal friction %v, want %v", got, tc.wantFriction)
+			}
+			if ie.glideStep(5, false, 8) != 20 || ie.glideFriction(false) != 0.985 {
+				t.Fatal("vertical glide changed")
+			}
+		})
+	}
+}

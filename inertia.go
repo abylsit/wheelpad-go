@@ -17,10 +17,12 @@ type InertiaEngine struct {
 	minVelocity  float64
 	stopVelocity float64
 	gain         float64
-	// horizontalGain scales finger-driven horizontal scrolling only; glides are long enough.
-	horizontalGain float64
-	interval       time.Duration
-	enabled        bool
+	// horizontalGain scales horizontal scrolling, both finger-driven and gliding, so a
+	// flick carries on at the speed the finger had.
+	horizontalGain     float64
+	horizontalFriction float64
+	interval           time.Duration
+	enabled            bool
 
 	mu        sync.Mutex
 	cancelFn  context.CancelFunc
@@ -31,14 +33,15 @@ type InertiaEngine struct {
 // NewInertiaEngine creates a new InertiaEngine.
 func NewInertiaEngine(vScroll *evdev.InputDevice, writeMutex *sync.Mutex, cfg InertiaConfig) *InertiaEngine {
 	return &InertiaEngine{
-		vScroll:      vScroll,
-		writeMutex:   writeMutex,
-		friction:     cfg.Friction,
-		minVelocity:  cfg.MinVelocity,
-		stopVelocity: cfg.StopVelocity,
-		gain:         cfg.Gain,
-		interval:     time.Duration(cfg.Interval * float64(time.Second)),
-		enabled:      cfg.Enabled,
+		vScroll:            vScroll,
+		writeMutex:         writeMutex,
+		friction:           cfg.Friction,
+		horizontalFriction: cfg.HorizontalFriction,
+		minVelocity:        cfg.MinVelocity,
+		stopVelocity:       cfg.StopVelocity,
+		gain:               cfg.Gain,
+		interval:           time.Duration(cfg.Interval * float64(time.Second)),
+		enabled:            cfg.Enabled,
 	}
 }
 
@@ -105,6 +108,23 @@ func (ie *InertiaEngine) stoppingVelocity() float64 {
 	return ie.minVelocity
 }
 
+// glideFriction lets horizontal glides, which start faster by horizontalGain, slow down sooner.
+func (ie *InertiaEngine) glideFriction(horizontal bool) float64 {
+	if horizontal && ie.horizontalFriction > 0 {
+		return ie.horizontalFriction
+	}
+	return ie.friction
+}
+
+// glideStep is the scroll distance for one 16 ms reference tick at the given speed.
+func (ie *InertiaEngine) glideStep(velocity float64, horizontal bool, hiresStep int32) float64 {
+	step := float64(hiresStep) * (velocity / 2.0)
+	if horizontal && ie.horizontalGain > 0 {
+		step *= ie.horizontalGain
+	}
+	return step
+}
+
 // run performs the periodic scroll events with fractional accumulation and rate-independent decay.
 func (ie *InertiaEngine) run(ctx context.Context, velocity float64, direction int32, horizontal bool, hiresStep int32) {
 	ticker := time.NewTicker(ie.interval)
@@ -113,7 +133,7 @@ func (ie *InertiaEngine) run(ctx context.Context, velocity float64, direction in
 	// Older configs retain their original stopping threshold.
 	stopVelocity := ie.stoppingVelocity()
 	refScale := ie.interval.Seconds() / 0.016
-	decay := math.Pow(ie.friction, refScale)
+	decay := math.Pow(ie.glideFriction(horizontal), refScale)
 	var accum float64
 
 	for velocity > stopVelocity {
@@ -121,7 +141,7 @@ func (ie *InertiaEngine) run(ctx context.Context, velocity float64, direction in
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			step := float64(hiresStep) * (velocity / 2.0) * refScale
+			step := ie.glideStep(velocity, horizontal, hiresStep) * refScale
 			// Stop horizontal glides before clicks drift more than 300ms apart.
 			if horizontal && step/ie.interval.Seconds() < 120.0/0.30 {
 				return

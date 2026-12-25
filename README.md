@@ -140,6 +140,9 @@ min_velocity = 0.5
 # Optional: multiplies the release speed so flicks glide faster and further.
 # When omitted or <= 0, uses 1 (original behavior).
 # gain = 2.0
+# Optional: friction for sideways glides only. They start faster by horizontal_gain,
+# so a lower value keeps them from running too far. When omitted, uses friction.
+# horizontal_friction = 0.95
 interval = 0.016
 ```
 

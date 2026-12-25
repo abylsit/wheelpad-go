@@ -20,7 +20,7 @@ type WheelpadConfig struct {
 	Sensitivity   float64 `toml:"sensitivity"`
 	HiresStep     int32   `toml:"hires_step"`
 	NaturalScroll bool    `toml:"natural_scroll"`
-	// HorizontalGain multiplies two-finger horizontal scrolling.
+	// HorizontalGain multiplies two-finger horizontal scrolling and its glide.
 	HorizontalGain float64 `toml:"horizontal_gain"`
 }
 
@@ -34,12 +34,14 @@ type SpeedConfig struct {
 }
 
 type InertiaConfig struct {
-	Enabled      bool    `toml:"enabled"`
-	Friction     float64 `toml:"friction"`
-	MinVelocity  float64 `toml:"min_velocity"`
-	StopVelocity float64 `toml:"stop_velocity"`
-	Gain         float64 `toml:"gain"`
-	Interval     float64 `toml:"interval"` // in seconds
+	Enabled  bool    `toml:"enabled"`
+	Friction float64 `toml:"friction"`
+	// HorizontalFriction overrides friction for horizontal glides when set.
+	HorizontalFriction float64 `toml:"horizontal_friction"`
+	MinVelocity        float64 `toml:"min_velocity"`
+	StopVelocity       float64 `toml:"stop_velocity"`
+	Gain               float64 `toml:"gain"`
+	Interval           float64 `toml:"interval"` // in seconds
 }
 
 type Config struct {
@@ -89,6 +91,9 @@ func (cfg *Config) Normalize() {
 		cfg.Inertia.Friction = 0.999
 	} else if cfg.Inertia.Friction < 0 {
 		cfg.Inertia.Friction = 0
+	}
+	if cfg.Inertia.HorizontalFriction >= 1.0 {
+		cfg.Inertia.HorizontalFriction = 0.999
 	}
 	if cfg.Inertia.Interval <= 0 {
 		cfg.Inertia.Interval = 0.016
